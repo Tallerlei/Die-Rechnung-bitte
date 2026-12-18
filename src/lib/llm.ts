@@ -1,6 +1,6 @@
 import { extractedJobSchema, formatIssues, UNITS, type ExtractedJob } from './schemas'
 
-export type LlmProvider = 'gemini' | 'openai'
+export type LlmProvider = 'gemini' | 'openrouter' | 'openai'
 
 export interface LlmSettings {
   provider: LlmProvider
@@ -13,6 +13,7 @@ export interface LlmSettings {
 /** Offline fallbacks only - the live model list (listModels) replaces them as soon as a key is entered. */
 export const LLM_DEFAULTS: Record<LlmProvider, Omit<LlmSettings, 'apiKey'>> = {
   gemini: { provider: 'gemini', model: 'gemini-3.5-flash-lite', baseUrl: '' },
+  openrouter: { provider: 'openrouter', model: 'openrouter/free', baseUrl: 'https://openrouter.ai/api/v1' },
   openai: { provider: 'openai', model: 'gpt-4o-mini', baseUrl: 'https://api.openai.com/v1' },
 }
 
@@ -52,13 +53,47 @@ async function listOpenAiModels(baseUrl: string, apiKey: string, signal?: AbortS
   return (data.data ?? []).map((m) => m.id)
 }
 
+interface OpenRouterModel {
+  id: string
+  architecture?: { output_modalities?: string[] }
+  endpoints?: string[]
+}
+
+async function listOpenRouterModels(apiKey: string, signal?: AbortSignal): Promise<string[]> {
+  // /models/user reflects the key's workspace restrictions. It returns the same OpenAI-style { data }.
+  const response = await fetch(`${LLM_DEFAULTS.openrouter.baseUrl}/models/user`, {
+    headers: providerHeaders('openrouter', apiKey),
+    signal,
+  })
+  if (!response.ok) throw new Error(await readError(response))
+  const data = (await response.json()) as { data?: OpenRouterModel[] }
+  return (data.data ?? [])
+    .filter(
+      (model) =>
+        (!model.architecture?.output_modalities || model.architecture.output_modalities.includes('text')) &&
+        (!model.endpoints || model.endpoints.includes('/api/v1/chat/completions')),
+    )
+    .map((model) => model.id)
+}
+
 /** The provider's current text models, fetched live with the user's key, sorted for display. */
 export async function listModels(settings: LlmSettings, signal?: AbortSignal): Promise<string[]> {
   const ids =
     settings.provider === 'gemini'
       ? await listGeminiModels(settings.apiKey, signal)
-      : await listOpenAiModels(settings.baseUrl, settings.apiKey, signal)
-  return [...new Set(ids)].filter((id) => !NON_TEXT_MODEL.test(id)).sort((a, b) => a.localeCompare(b))
+      : settings.provider === 'openrouter'
+        ? await listOpenRouterModels(settings.apiKey, signal)
+        : await listOpenAiModels(settings.baseUrl, settings.apiKey, signal)
+  return [...new Set(ids)].filter((id) => !NON_TEXT_MODEL.test(id)).sort((a, b) => {
+    // OpenRouter uses ":free" for zero-cost variants and "openrouter/free" for the free router.
+    if (settings.provider === 'openrouter') {
+      const aFree = a === 'openrouter/free' || a.endsWith(':free')
+      const bFree = b === 'openrouter/free' || b.endsWith(':free')
+      if (aFree !== bFree) return aFree ? -1 : 1
+      if (a === 'openrouter/free' || b === 'openrouter/free') return a === 'openrouter/free' ? -1 : 1
+    }
+    return a.localeCompare(b)
+  })
 }
 
 const isUnstable = (id: string) => /preview|exp|latest|\d{4}-\d{2}-\d{2}|-\d{3,}$/i.test(id)
@@ -69,6 +104,9 @@ const versionOf = (id: string) => Number(/(?:gemini|gpt)-(\d+(?:\.\d+)?)/i.exec(
  * "flash"; OpenAI "mini"). Falls back to the first model for other OpenAI-compatible endpoints.
  */
 export function pickDefaultModel(models: string[], provider: LlmProvider): string | undefined {
+  if (provider === 'openrouter') {
+    return models.find((id) => id === 'openrouter/free') ?? models.find((id) => id.endsWith(':free')) ?? models[0]
+  }
   const tiers =
     provider === 'gemini'
       ? [/^gemini-[\d.]+-flash-lite$/, /^gemini-[\d.]+-flash$/, /^gemini-/]
@@ -149,11 +187,13 @@ async function callOpenAiCompatible(settings: LlmSettings, note: string, today: 
   const base = settings.baseUrl.replace(/\/+$/, '')
   const response = await fetch(`${base}/chat/completions`, {
     method: 'POST',
-    headers: { 'content-type': 'application/json', authorization: `Bearer ${settings.apiKey}` },
+    headers: { 'content-type': 'application/json', ...providerHeaders(settings.provider, settings.apiKey) },
     body: JSON.stringify({
       model: settings.model,
       temperature: 0,
-      response_format: { type: 'json_object' },
+      // OpenRouter's catalog includes providers that support JSON via instruction only. The prompt
+      // requests JSON explicitly and our Zod parser still rejects non-JSON output.
+      ...(settings.provider === 'openai' ? { response_format: { type: 'json_object' } } : {}),
       messages: [
         { role: 'system', content: SYSTEM_PROMPT },
         { role: 'user', content: `Heute ist ${today}.\n\nNotiz:\n${note}` },
@@ -163,6 +203,15 @@ async function callOpenAiCompatible(settings: LlmSettings, note: string, today: 
   if (!response.ok) throw new Error(await readError(response))
   const data = (await response.json()) as { choices?: { message?: { content?: string } }[] }
   return data.choices?.[0]?.message?.content ?? ''
+}
+
+function providerHeaders(provider: LlmProvider, apiKey: string): Record<string, string> {
+  const headers = { authorization: `Bearer ${apiKey}` }
+  if (provider !== 'openrouter') return headers
+  if (typeof window !== 'undefined') {
+    return { ...headers, 'HTTP-Referer': window.location.origin, 'X-Title': 'Handwerker E-Rechnung' }
+  }
+  return headers
 }
 
 /** Sends the note straight from the browser to the user's own provider (BYOK) and validates the answer. */

@@ -10,12 +10,12 @@ can be served by any static host.
 1. **Firmenprofil**: your own business details, validated with Zod and stored in `localStorage`.
    Use "Demo-Daten laden" to try the app straight away.
 2. **Baustellen-Notiz**: paste a note ("Beispiel-Notiz einfügen" adds a sample). With your own
-   Gemini or OpenAI-compatible API key, "Positionen extrahieren" returns **only** the buyer and the line
+   Gemini, OpenRouter or OpenAI-compatible API key, "Positionen extrahieren" returns **only** the buyer and the line
    items as JSON, validated by Zod (`src/lib/schemas.ts`). The model never computes totals or tax.
    The key is kept in `sessionStorage` and sent only to the chosen provider. Once a key is entered, the
-   provider's current model list is loaded live (Gemini `GET /v1beta/models`, OpenAI-compatible
-   `GET /models`). A model that is no longer offered is replaced by the newest stable "flash-lite"
-   (Gemini) or "mini" (OpenAI) model.
+   provider's current model list is loaded live (   Gemini `GET /v1beta/models`, OpenRouter `GET /models/user` (free models first), or an
+   OpenAI-compatible `GET /models`). A model that is no longer offered is replaced by the newest stable
+   "flash-lite" (Gemini), the OpenRouter free-model router, or "mini" (OpenAI).
    Without a key, fill in every field by hand.
 3. **Rechnung**: edit everything. Live totals come from `computeInvoice()` in `@jasy/e-invoice`.
 4. **Erzeugen**: `renderZugferd()` runs in the browser and produces the PDF/A-3 with its embedded

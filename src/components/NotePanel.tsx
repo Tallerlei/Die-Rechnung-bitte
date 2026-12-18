@@ -8,6 +8,11 @@ import { Card, ErrorList, Field } from './ui'
 
 const SETTINGS_KEY = 'handwerker-e-rechnung.llm-settings.v1'
 const API_KEY_KEY = 'handwerker-e-rechnung.llm-key'
+const providerKey = (provider: LlmProvider) => `${API_KEY_KEY}.${provider}`
+
+function loadProviderKey(provider: LlmProvider, allowLegacy = false): string {
+  return sessionStorage.getItem(providerKey(provider)) ?? (allowLegacy ? sessionStorage.getItem(API_KEY_KEY) : null) ?? ''
+}
 
 function loadSettings(): LlmSettings {
   let stored: Partial<LlmSettings> = {}
@@ -16,14 +21,15 @@ function loadSettings(): LlmSettings {
   } catch {
     // ignore corrupted settings
   }
-  const provider: LlmProvider = stored.provider === 'openai' ? 'openai' : 'gemini'
+  const provider: LlmProvider =
+    stored.provider === 'openai' || stored.provider === 'openrouter' ? stored.provider : 'gemini'
   return {
     ...LLM_DEFAULTS[provider],
     ...(stored.model ? { model: stored.model } : {}),
     ...(stored.baseUrl ? { baseUrl: stored.baseUrl } : {}),
     provider,
     // The key only lives for this browser session and is sent to nobody but the chosen provider.
-    apiKey: sessionStorage.getItem(API_KEY_KEY) ?? '',
+    apiKey: loadProviderKey(provider, true),
   }
 }
 
@@ -56,8 +62,10 @@ export function NotePanel({ note, onNoteChange, onExtracted }: Props) {
     const { provider, model, baseUrl, apiKey } = settings
     modelRef.current = model
     localStorage.setItem(SETTINGS_KEY, JSON.stringify({ provider, model, baseUrl }))
-    if (apiKey) sessionStorage.setItem(API_KEY_KEY, apiKey)
-    else sessionStorage.removeItem(API_KEY_KEY)
+    if (apiKey) sessionStorage.setItem(providerKey(provider), apiKey)
+    else sessionStorage.removeItem(providerKey(provider))
+    // Migrate the old shared key once for its provider, so it cannot later be sent to another one.
+    sessionStorage.removeItem(API_KEY_KEY)
   }, [settings])
 
   const { provider, apiKey, baseUrl } = settings
@@ -81,7 +89,9 @@ export function NotePanel({ note, onNoteChange, onExtracted }: Props) {
           message:
             model !== previous
               ? `„${previous}“ ist nicht (mehr) verfügbar – „${model}“ gewählt.`
-              : `${models.length} Modelle verfügbar.`,
+              : provider === 'openrouter'
+                ? `${models.length} Modelle verfügbar – kostenlose zuerst.`
+                : `${models.length} Modelle verfügbar.`,
         })
       } catch (error) {
         if (controller.signal.aborted) return
@@ -149,10 +159,11 @@ export function NotePanel({ note, onNoteChange, onExtracted }: Props) {
               value={settings.provider}
               onChange={(e) => {
                 const provider = e.target.value as LlmProvider
-                setSettings((s) => ({ ...LLM_DEFAULTS[provider], apiKey: s.apiKey }))
+                setSettings(() => ({ ...LLM_DEFAULTS[provider], apiKey: loadProviderKey(provider) }))
               }}
             >
               <option value="gemini">Google Gemini</option>
+              <option value="openrouter">OpenRouter (viele Gratis-Modelle)</option>
               <option value="openai">OpenAI-kompatibel</option>
             </select>
           </label>
@@ -218,7 +229,7 @@ export function NotePanel({ note, onNoteChange, onExtracted }: Props) {
             autoComplete="off"
             value={settings.apiKey}
             onChange={(e) => setSettings((s) => ({ ...s, apiKey: e.target.value }))}
-            hint="Bleibt nur in dieser Browser-Sitzung (sessionStorage) und geht direkt an den gewählten Anbieter."
+            hint="Bleibt nur in dieser Browser-Sitzung (sessionStorage), getrennt pro Anbieter, und geht nur dorthin."
           />
         </div>
       </details>
