@@ -10,9 +10,80 @@ export interface LlmSettings {
   baseUrl: string
 }
 
+/** Offline fallbacks only - the live model list (listModels) replaces them as soon as a key is entered. */
 export const LLM_DEFAULTS: Record<LlmProvider, Omit<LlmSettings, 'apiKey'>> = {
-  gemini: { provider: 'gemini', model: 'gemini-2.5-flash', baseUrl: '' },
+  gemini: { provider: 'gemini', model: 'gemini-3.5-flash-lite', baseUrl: '' },
   openai: { provider: 'openai', model: 'gpt-4o-mini', baseUrl: 'https://api.openai.com/v1' },
+}
+
+const GEMINI_API = 'https://generativelanguage.googleapis.com/v1beta'
+
+// Models that cannot answer a text prompt with JSON (embeddings, speech, images, realtime ...).
+const NON_TEXT_MODEL = /embed|tts|whisper|transcribe|audio|realtime|live|image|imagen|veo|dall-e|moderation|aqa/i
+
+interface GeminiModelList {
+  models?: { name: string; supportedGenerationMethods?: string[] }[]
+  nextPageToken?: string
+}
+
+async function listGeminiModels(apiKey: string, signal?: AbortSignal): Promise<string[]> {
+  const ids: string[] = []
+  let pageToken = ''
+  do {
+    const url = `${GEMINI_API}/models?pageSize=1000${pageToken ? `&pageToken=${encodeURIComponent(pageToken)}` : ''}`
+    const response = await fetch(url, { headers: { 'x-goog-api-key': apiKey }, signal })
+    if (!response.ok) throw new Error(await readError(response))
+    const page = (await response.json()) as GeminiModelList
+    for (const model of page.models ?? []) {
+      if (model.supportedGenerationMethods?.includes('generateContent')) ids.push(model.name.replace(/^models\//, ''))
+    }
+    pageToken = page.nextPageToken ?? ''
+  } while (pageToken)
+  return ids
+}
+
+async function listOpenAiModels(baseUrl: string, apiKey: string, signal?: AbortSignal): Promise<string[]> {
+  const response = await fetch(`${baseUrl.replace(/\/+$/, '')}/models`, {
+    headers: { authorization: `Bearer ${apiKey}` },
+    signal,
+  })
+  if (!response.ok) throw new Error(await readError(response))
+  const data = (await response.json()) as { data?: { id: string }[] }
+  return (data.data ?? []).map((m) => m.id)
+}
+
+/** The provider's current text models, fetched live with the user's key, sorted for display. */
+export async function listModels(settings: LlmSettings, signal?: AbortSignal): Promise<string[]> {
+  const ids =
+    settings.provider === 'gemini'
+      ? await listGeminiModels(settings.apiKey, signal)
+      : await listOpenAiModels(settings.baseUrl, settings.apiKey, signal)
+  return [...new Set(ids)].filter((id) => !NON_TEXT_MODEL.test(id)).sort((a, b) => a.localeCompare(b))
+}
+
+const isUnstable = (id: string) => /preview|exp|latest|\d{4}-\d{2}-\d{2}|-\d{3,}$/i.test(id)
+const versionOf = (id: string) => Number(/(?:gemini|gpt)-(\d+(?:\.\d+)?)/i.exec(id)?.[1] ?? 0)
+
+/**
+ * A sensible default from a live list: the newest stable cheap/fast tier (Gemini "flash-lite", then
+ * "flash"; OpenAI "mini"). Falls back to the first model for other OpenAI-compatible endpoints.
+ */
+export function pickDefaultModel(models: string[], provider: LlmProvider): string | undefined {
+  const tiers =
+    provider === 'gemini'
+      ? [/^gemini-[\d.]+-flash-lite$/, /^gemini-[\d.]+-flash$/, /^gemini-/]
+      : [/^gpt-[\d.]+o?-mini$/, /^gpt-/]
+  for (const tier of tiers) {
+    const candidates = models.filter((id) => tier.test(id) && !isUnstable(id))
+    if (candidates.length) return candidates.sort((a, b) => versionOf(b) - versionOf(a))[0]
+  }
+  return models[0]
+}
+
+/** Keeps the user's model while the provider still offers it; otherwise picks a valid default. */
+export function resolveModel(current: string, models: string[], provider: LlmProvider): string {
+  if (models.length === 0 || models.includes(current)) return current
+  return pickDefaultModel(models, provider) ?? current
 }
 
 const unitList = Object.entries(UNITS)
@@ -59,7 +130,7 @@ async function readError(response: Response): Promise<string> {
 }
 
 async function callGemini(settings: LlmSettings, note: string, today: string): Promise<string> {
-  const url = `https://generativelanguage.googleapis.com/v1beta/models/${encodeURIComponent(settings.model)}:generateContent`
+  const url = `${GEMINI_API}/models/${encodeURIComponent(settings.model)}:generateContent`
   const response = await fetch(url, {
     method: 'POST',
     headers: { 'content-type': 'application/json', 'x-goog-api-key': settings.apiKey },

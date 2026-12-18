@@ -1,7 +1,7 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { SAMPLE_NOTE } from '../lib/demo'
 import { todayIso } from '../lib/einvoice'
-import { extractJob, LLM_DEFAULTS, type LlmProvider, type LlmSettings } from '../lib/llm'
+import { extractJob, listModels, LLM_DEFAULTS, resolveModel, type LlmProvider, type LlmSettings } from '../lib/llm'
 import type { ExtractedJob } from '../lib/schemas'
 import { buttonClass, inputClass } from './styles'
 import { Card, ErrorList, Field } from './ui'
@@ -33,20 +33,75 @@ interface Props {
   onExtracted: (job: ExtractedJob) => void
 }
 
+interface ModelList {
+  /** provider|baseUrl|apiKey the list was loaded for - a list for other settings is ignored. */
+  key: string
+  status: 'idle' | 'loading' | 'ready' | 'error'
+  models: string[]
+  message: string
+}
+
 export function NotePanel({ note, onNoteChange, onExtracted }: Props) {
   const [settings, setSettings] = useState(loadSettings)
   const [busy, setBusy] = useState(false)
   const [errors, setErrors] = useState<string[]>([])
   const [info, setInfo] = useState('')
+  const [modelList, setModelList] = useState<ModelList>({ key: '', status: 'idle', models: [], message: '' })
+  const [reloadToken, setReloadToken] = useState(0)
+  const modelRef = useRef(settings.model)
+  // Open on first visit (no key yet); afterwards the user toggles it - typing a key must not collapse it.
+  const [startOpen] = useState(() => !settings.apiKey)
 
   useEffect(() => {
     const { provider, model, baseUrl, apiKey } = settings
+    modelRef.current = model
     localStorage.setItem(SETTINGS_KEY, JSON.stringify({ provider, model, baseUrl }))
     if (apiKey) sessionStorage.setItem(API_KEY_KEY, apiKey)
     else sessionStorage.removeItem(API_KEY_KEY)
   }, [settings])
 
-  const hasKey = settings.apiKey.trim() !== ''
+  const { provider, apiKey, baseUrl } = settings
+  const listKey = `${provider}|${baseUrl}|${apiKey}`
+
+  // Load the provider's live model list whenever the key/endpoint changes, so the chosen model is valid.
+  useEffect(() => {
+    if (!apiKey.trim()) return
+    const controller = new AbortController()
+    const timer = setTimeout(async () => {
+      setModelList({ key: listKey, status: 'loading', models: [], message: '' })
+      try {
+        const models = await listModels({ provider, apiKey, baseUrl, model: '' }, controller.signal)
+        const previous = modelRef.current
+        const model = resolveModel(previous, models, provider)
+        if (model !== previous) setSettings((s) => ({ ...s, model }))
+        setModelList({
+          key: listKey,
+          status: 'ready',
+          models,
+          message:
+            model !== previous
+              ? `„${previous}“ ist nicht (mehr) verfügbar – „${model}“ gewählt.`
+              : `${models.length} Modelle verfügbar.`,
+        })
+      } catch (error) {
+        if (controller.signal.aborted) return
+        setModelList({
+          key: listKey,
+          status: 'error',
+          models: [],
+          message: `Modellliste nicht abrufbar (${error instanceof Error ? error.message : String(error)}). Modell bitte von Hand eintragen.`,
+        })
+      }
+    }, 500)
+    return () => {
+      clearTimeout(timer)
+      controller.abort()
+    }
+  }, [provider, apiKey, baseUrl, listKey, reloadToken])
+
+  const hasKey = apiKey.trim() !== ''
+  const list = hasKey && modelList.key === listKey ? modelList : null
+  const models = list?.status === 'ready' ? list.models : []
 
   const extract = async () => {
     setBusy(true)
@@ -59,6 +114,8 @@ export function NotePanel({ note, onNoteChange, onExtracted }: Props) {
       setInfo(`${result.job.lineItems.length} Position(en) übernommen – bitte unten prüfen.`)
     } else {
       setErrors(result.errors)
+      // An unknown/retired model answers 404: refresh the list so a valid one gets selected.
+      if (result.errors.some((e) => e.includes('HTTP 404'))) setReloadToken((n) => n + 1)
     }
   }
 
@@ -80,7 +137,7 @@ export function NotePanel({ note, onNoteChange, onExtracted }: Props) {
         aria-label="Baustellen-Notiz"
       />
 
-      <details className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm" open={!hasKey}>
+      <details className="mt-3 rounded-md border border-slate-200 bg-slate-50 px-3 py-2 text-sm" open={startOpen}>
         <summary className="cursor-pointer font-medium text-slate-700">
           KI-Anbieter (optional, eigener API-Schlüssel) {hasKey ? '✓' : ''}
         </summary>
@@ -99,7 +156,52 @@ export function NotePanel({ note, onNoteChange, onExtracted }: Props) {
               <option value="openai">OpenAI-kompatibel</option>
             </select>
           </label>
-          <Field label="Modell" value={settings.model} onChange={(e) => setSettings((s) => ({ ...s, model: e.target.value }))} />
+          <div className="block text-sm">
+            <div className="mb-1 flex items-center justify-between">
+              <label htmlFor="llm-model" className="font-medium text-slate-700">
+                Modell
+              </label>
+              <button
+                type="button"
+                className={buttonClass.ghost}
+                disabled={!hasKey || list?.status === 'loading'}
+                onClick={() => setReloadToken((n) => n + 1)}
+                title="Aktuelle Modellliste beim Anbieter abrufen"
+              >
+                {list?.status === 'loading' ? 'lädt …' : '↻ Liste aktualisieren'}
+              </button>
+            </div>
+            {models.length > 0 ? (
+              <select
+                id="llm-model"
+                className={inputClass}
+                value={settings.model}
+                onChange={(e) => setSettings((s) => ({ ...s, model: e.target.value }))}
+              >
+                {models.map((id) => (
+                  <option key={id} value={id}>
+                    {id}
+                  </option>
+                ))}
+              </select>
+            ) : (
+              <input
+                id="llm-model"
+                className={inputClass}
+                value={settings.model}
+                onChange={(e) => setSettings((s) => ({ ...s, model: e.target.value }))}
+              />
+            )}
+            {list?.message ? (
+              <span className={`mt-1 block text-xs ${list.status === 'error' ? 'text-red-600' : 'text-slate-500'}`}>
+                {list.message}
+              </span>
+            ) : (
+              <span className="mt-1 block text-xs text-slate-500">
+                {hasKey ? 'Lade verfügbare Modelle …' : 'Mit API-Schlüssel wird die aktuelle Modellliste geladen.'}
+              </span>
+            )}
+          </div>
           {settings.provider === 'openai' ? (
             <Field
               className="sm:col-span-2"
